@@ -53,7 +53,7 @@ ctx.provide('@huai_xin/dsh-workbuddy/state', stateService)
 | --- | --- |
 | `getSnapshot()` | 同一份数据期间返回**同一引用**（喂 `useSyncExternalStore` 的前提）；没数据时返回空 `providers`，**永不抛错** |
 | `subscribe(fn)` | 返回取消订阅函数 |
-| `refreshCredits(region)` | 调宿主 `/workbuddy/credits`，返回该部署的积分对象 |
+| `refreshCredits(region)` | 调宿主 `/workbuddy/credits`，返回部署汇总；宿主同时回传该部署各账号余额，供面板统一更新 |
 | `login(region)` | 调宿主 `/workbuddy/login`，返回 `{ url }` 之类的登录信息 |
 | `renew(region?)` | 调宿主 `/workbuddy/refresh`；不给 region 就两个一起续 |
 
@@ -135,6 +135,63 @@ ctx.provide('@huai_xin/dsh-workbuddy/state', stateService)
 面板仍然自己加载当前 tab（它要渲染表格），但**不再发布快照**：它只知道当前 tab，发出去会把
 另一个部署的模型清空。面板只在动作后调 `refresh()`。
 
+### 模型选择器里的卡片：`provider-card` 槽位
+
+`dsh-model-picker` 把模型卡片的**外壳**（卡片头、折叠、分组、选中态）留在自己那边，正文通过
+子槽位 `conversation.input.model.provider-card` 对外开放。本插件在同一个 keyed 槽位注册两条 v2 entry：
+正文与可选卡头附件。picker 只支持 v2；不再保留旧版整卡协议。
+
+```js
+const PROVIDER_CARD_KEY = '@huai_xin/dsh-workbuddy'
+register(PROVIDER_CARD_KEY + '#body', ModelCardBody)
+register(PROVIDER_CARD_KEY + '#head', ModelCardHead)
+```
+
+**`key` 是卡片 key，不是 provider id。** 选择器按 provider id 的前缀算卡片 key
+（`@huai_xin/dsh-workbuddy/cn`、`/intl` 都归到 `@huai_xin/dsh-workbuddy`），所以这里写包名，
+两个部署共享一张卡。写成一个具体部署会让另一张卡退化成通用正文。
+
+**注入的翻译函数必须叫 `wbT`，不能叫 `t`。** 槽位组装顺序是
+`{...kit}{...injected}{...slotInjected.props}{...ownerProps}`，owner props 最后覆盖且自带 `t`
+（它自己的字典）。叫 `t` 会被静默顶掉，界面变成选择器的英文文案，而且不报错——踩过。
+
+**v2 正文契约。** `#body` 收到 `version: 2`、`cardKey`、`sections`、
+`activeGroupId`、`searching`、`selection`、`onSelectSection`、`onSelectModel`、`renderLabel`、
+`renderSection(section, { label, showEmpty, children })`、`renderItem(group, model)`、
+`renderRow(group, model, { leading, trailing })`。不再有 `folded/title/t/renderChevron`：picker
+持有外壳和折叠状态，WorkBuddy 只画正文、账户信息与行装饰。行和小节都通过 picker renderer
+绘制，保持可访问性、焦点与高度一致。
+
+- `sections` 是 picker 给的目录分组；快照里已出现但目录暂缺的部署会以空模型 section 补进来
+  （搜索时不补），避免刚登录的部署消失。section 按本插件 `PICK_REGION_ORDER = ['cn','intl']` 排序；
+- 多部署且非搜索时显示部署标签，`onSelectSection(groupId)` 报告切换；搜索时隐藏标签并展示全部命中
+  部署，账户行随 section 渲染，避免筛选时余额消失；
+- `renderSection` 负责 section 外观与空态，`renderRow` 负责模型按钮；本插件给 row renderer 提供
+  leading/trailing 装饰节点（负载圆点与状态/价格尾标）；
+- `onSelectModel` 收到完整 provider 与 model 对象；`renderLabel` 由 picker 提供搜索高亮；
+- 不再注册裸卡片 key，也不接受 v1 整卡 props。旧 picker 会显示通用卡；定制正文需要双方升级到 v2，
+  避免两套外壳、折叠与无障碍语义并行漂移。
+- **主题色由本插件声明**：卡片根上 `style: { '--dmp-accent': PROVIDER_CARD_ACCENT }`（青绿
+  `#12bfa0`），选择器的选中行、标签下划线和淡色细节会继承；`PICK_CSS` 里仍写
+  `var(--dmp-accent, #12bfa0)` 兜底。选择器只提供变量名，不认识这个颜色。
+- 这张卡被选择器**固定置顶**（`order.js` 的 `PINNED_PROVIDER`），因为余额 / 负载 / 登录入口
+  是打开列表先要看的东西。不需要这边声明，也别在卡片里假设自己排第几。
+
+**卡片自己订阅自己的状态服务。** 组件里 `useState(state?.getSnapshot?.() ?? EMPTY_SNAPSHOT)` +
+`useEffect` 里 `state.subscribe(...)` 并主动 `state.refresh()`：选择器不认识这个服务的形状，
+也没义务替我们轮询。`inject` 拿到的服务实例在注册时绑定，别在渲染期重新 `ctx.get`。
+
+**样式自己注入，不污染选择器的样式表。** `PICK_CSS` 是一段独立字符串，`apply()` 里
+`document.createElement('style')` + `dataset.dshWorkbuddy = 'picker-card'`，用 `ctx.effect` 清理。
+① 要判断 `typeof document !== 'undefined'`（离线测试没有 DOM）；② 类名统一 `wb-pick-*`，
+复用选择器的 `dmp-card` / `dmp-item` 外壳类；③ 身份色写 `var(--dmp-accent, #12bfa0)`，并在
+卡片根上声明 `--dmp-accent`——选择器提供变量名，颜色归我们，它那边不认识 `#12bfa0`。
+
+**失败要吞掉、也要能看见。** 登录 / 刷新 / 续期的 `catch` 不往界面抛（选择器不是讲登录失败
+的地方），但 `report('picker-card-failed: …')` 要照写，宿主日志里能查到是哪一步挂的。
+
+**测试**：`test/unit/client.mjs` 的「contributed model card」块渲染 `#body` 与 `#head`；断言只注册两条 v2 key、body 不画共享外壳、section/row 委托给 picker renderer，并覆盖部署标签、账户行、搜索态行装饰及续期附件。注册表断言里 `injected` 必须是 `['settings.section', 'conversation.input.model.provider-card']` 两条，多了说明槽位名字写错了。
+
 ## 目录与分层
 
 ```
@@ -148,7 +205,8 @@ src/
   account/
     pool.js         账号池：一个部署一份 accounts-<部署>.json，第 1 个账号零迁移
     auth.js         登录/续期协议、按账号的凭据读写、账号状态
-    credits.js      积分、签到、启动/午夜自动领取
+    credits.js      账号余额快照、签到与启动/午夜自动领取
+    onboarding.js   登录后目录失效、拓扑通知、账号探测与签到
   catalog/
     catalog.js      实时目录（scoped + /v3/config 并行合并）+ 准入策略
     catalog-cache.js 目录落盘缓存（追加、缺字段不覆盖、倍率不落盘）
@@ -165,7 +223,7 @@ src/
   panel/
     api.js          面板用的宿主路由 /workbuddy/*
 client/index.js     设置面板（`settings.section` 槽位的客户端半边；同时 provide 状态服务）
-test/unit/          离线单测（`npm test`，17 个）
+test/unit/          离线单测（`npm test`，18 个）
 test/live/          需要真实账号的在线探针与诊断脚本
 ```
 
@@ -311,13 +369,13 @@ test/live/          需要真实账号的在线探针与诊断脚本
   渲染断言覆盖到（它用一个小号 React **真的渲染**面板，缺 helper / 缺词典键会当场报错）。
 - 面板外观改动后跑 `node test/live/ui-preview.mjs` 并用截图对比（输出在 `%TEMP%`）。
 
-### 17 个离线单测各管什么
+### 18 个离线单测各管什么
 
 ```sh
 npm test                          # 全部
 node test/unit/plugin.mjs         # provider 注册、目录、/workbuddy 命令、HTTP 路由
 node test/unit/api.mjs            # 面板接口：状态载荷、积分/签到、参数校验、信任栅栏、图标
-node test/unit/client.mjs         # 客户端：注册、词典回退、完整渲染、同名排序、token 单位、状态服务、续期后刷新快照
+node test/unit/client.mjs         # 客户端：注册、完整渲染、余额刷新、同名排序、token 单位、状态服务与续期快照
 node test/unit/region-order.mjs   # 显示顺序 ↔ 客户端占位顺序 ↔ 默认标签三者一致
 node test/unit/wire.mjs           # 工具结果保持 tool 角色、配对、旧格式、角色映射、reasoning 回放
 node test/unit/endings.mjs        # 结束分类整张表 + 优先级
@@ -328,6 +386,7 @@ node test/unit/official-list.mjs  # 名单导入、字段级富化（不含倍�
 node test/unit/model-prefs.mjs    # 默认全停、只记启用集合、批量开关、退出保留、v1 迁移、分部署探测形态
 node test/unit/availability.mjs   # 探测分类、dead 有效期、按 id 合并、分部署/分账号台账、停用与恢复
 node test/unit/auth.mjs           # 退出删凭据、陈旧续期/登录结果不写回
+node test/unit/onboarding.mjs     # 登录完成后按真实账号执行探测与签到，故障彼此隔离
 node test/unit/logout.mjs         # 退出隐藏全部模型、但启用集合保留，登录后照旧
 node test/unit/pool.mjs           # 账号池：零迁移的主账号、追加顺序、按账号凭据、回退规则、旧版 id 复原与去重
 node test/unit/credits.mjs        # 自动签到按账号逐个签、各用各的令牌、各记各的 checkin

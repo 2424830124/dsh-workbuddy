@@ -130,7 +130,14 @@ window.__ModuleLoader__.load({
         accountCredits: '该账号的积分',
         renewAccount: '续期',
         renewAccountHint: '只续期这一个账号',
-        primaryAccountHint: '这个部署原有的账号（凭据就存在原来的位置）'
+        primaryAccountHint: '这个部署原有的账号（凭据就存在原来的位置）',
+        pickCredits: '积分',
+        pickCreditsLoading: '加载中…',
+        pickLogin: '登录',
+        pickLoginPending: '登录中…',
+        pickNoModels: '暂无可用模型',
+        pickExpand: '展开',
+        pickCollapse: '收起'
       },
       en: {
         section: 'WorkBuddy',
@@ -224,7 +231,14 @@ window.__ModuleLoader__.load({
         accountCredits: 'This account’s credits',
         renewAccount: 'Renew',
         renewAccountHint: 'Renew this account only',
-        primaryAccountHint: 'The deployment’s original account (its credentials stay where they always were)'
+        primaryAccountHint: 'The deployment’s original account (its credentials stay where they always were)',
+        pickCredits: 'Credits',
+        pickCreditsLoading: 'loading…',
+        pickLogin: 'Sign in',
+        pickLoginPending: 'Signing in…',
+        pickNoModels: 'No models available',
+        pickExpand: 'Expand',
+        pickCollapse: 'Collapse'
       }
     }
 
@@ -869,8 +883,8 @@ window.__ModuleLoader__.load({
          *
          * The published map only contains enabled models, so flipping one switch adds or
          * removes an entry — but its display values are already known. Re-reading to learn
-         * that costs two upstream round trips per deployment and was felt as a hitch on
-         * every click. Falls back to a full refresh when nothing has been published yet.
+         * that would also reload the catalog and per-account balance/check-in data on every
+         * click. Falls back to a full refresh when nothing has been published yet.
          */
         patchEnabled(regionId, ids, enabled) {
           if (lastModelMap?.[regionId]?.list === undefined) {
@@ -1104,10 +1118,9 @@ window.__ModuleLoader__.load({
           }
           if (body?.region !== undefined && CLEARS_MODELS.has(path)) setModelMap((current) => ({ ...current, [body.region]: undefined }))
           if (path === '/enabled' && body?.reset !== true && Array.isArray(body?.ids)) {
-            // The switch only changed a boolean per id, and `/state` costs two upstream
-            // round trips per deployment (credits + check-in) — measured at 346 ms, felt as
-            // a hitch on every click. Patch the row we already have and tell the state
-            // service the same thing.
+             // The switch only changed a boolean per id. `/state` refreshes per-account
+             // balances and check-in; the row already has its display values. Patch it in
+             // place and tell the state service the same thing.
             applyEnabledLocally(body.region, body.ids, body.enabled !== false)
           } else {
             await load()
@@ -1135,8 +1148,8 @@ window.__ModuleLoader__.load({
         } finally {
           // Whatever happened — a login started, a name imported, credits re-read — the
           // published snapshot is now stale, and a selector reading it has no other way to
-          // find out. A switch is the exception: it was patched in place above, and a full
-          // re-read costs two upstream round trips for nothing.
+           // find out. A switch is the exception: it was patched in place above, and a full
+           // re-read would repeat account balance/check-in and catalog requests for no new data.
           if (!(path === '/enabled' && body?.reset !== true)) {
             void stateService.refresh().catch(() => undefined)
           }
@@ -1217,13 +1230,7 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /**
-       * Re-read one account's balance (or a whole deployment's, when no account is named).
-       *
-       * A named account answers with that account's own balance; the deployment-level
-       * call answers with the same payload the panel already shows for the row, so it is
-       * simply merged back into the region entry.
-       */
+      /** Refresh the deployment snapshot; the host owns per-account and total semantics. */
       const refreshCredits = async (regionId, account) => {
         const key = account === undefined ? regionId : `${regionId}:${account}`
         setCreditBusy(key)
@@ -1231,27 +1238,19 @@ window.__ModuleLoader__.load({
         try {
           const query = account === undefined ? '' : `&account=${encodeURIComponent(account)}`
           const result = await request(`/credits?region=${encodeURIComponent(regionId)}${query}`)
+          if (!Array.isArray(result.accounts)) {
+            await load()
+            return
+          }
+          const refreshed = new Map(result.accounts.map((row) => [row.id, row.credits]))
           setState((current) => {
             if (current === null) return current
             const regions = current.regions.map((entry) => {
               if (entry.id !== regionId) return entry
-              if (account === undefined) {
-                return { ...entry, credits: result.credits ?? null }
-              }
-              const accounts = (entry.accounts ?? []).map((row) => row.id === account ? { ...row, credits: result.credits ?? null } : row)
-              // The sum shown on the head row has to follow a single account's refresh,
-              // otherwise the number the user just re-read disagrees with its own total.
-              let total = 0
-              let known = 0
-              let daily = 0
-              for (const row of accounts) {
-                if (row.credits?.ok !== true || typeof row.credits.total !== 'number') continue
-                total += row.credits.total
-                known += 1
-                if (typeof row.credits.daily === 'number') daily += row.credits.daily
-              }
-              const credits = known === 0 ? null : { supported: true, ok: true, total: Math.round(total * 100) / 100, daily: Math.round(daily * 100) / 100, accounts: known }
-              return { ...entry, accounts, credits }
+              const accounts = (entry.accounts ?? []).map((row) => refreshed.has(row.id)
+                ? { ...row, credits: refreshed.get(row.id) }
+                : row)
+              return { ...entry, accounts, credits: result.credits ?? null }
             })
             return { ...current, regions }
           })
@@ -1352,9 +1351,8 @@ window.__ModuleLoader__.load({
        *
        * The request is the whole job: it returns which ids were affected, and the row we
        * already hold knows everything else about them. Re-reading `/models` and `/state`
-       * afterwards is what made a click feel sticky — `/state` alone costs two upstream round
-       * trips per deployment (credits and check-in, 346 ms measured) and answers a question
-       * no switch asks.
+       * afterwards is what made a click feel sticky — `/state` refreshes per-account balances
+       * and check-in state, work no switch asks for.
        *
        * `reset` is the exception: it clears the whole recorded set (everything off, which is
        * the default), so the affected set is the whole list and only the host knows the
@@ -1635,7 +1633,7 @@ window.__ModuleLoader__.load({
               title: t('refreshCredits'),
               'aria-label': t('refreshCredits'),
               disabled: creditBusy === key || entry.loggedIn !== true,
-              onClick: () => void refreshCredits(regionId, entry.id)
+              onClick: () => refreshCredits(regionId, entry.id)
             }, creditBusy === key ? '…' : '⟳'),
             h('button', {
               key: 'renew',
@@ -1938,6 +1936,285 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ---------------------------------------------------------------------
+    // The model card this plugin contributes to the picker
+    // ---------------------------------------------------------------------
+    // The picker (dsh-model-picker) owns the list; it declares the child slot
+    // `conversation.input.model.provider-card` and hands each card to whichever
+    // plugin claims its key. This bundle claims its own package prefix, so the
+    // card that carries the balance, the sign-in entry, the renewal and the load
+    // dots lives here — next to the state it draws — instead of inside a picker
+    // that would otherwise have to know this plugin by name.
+    const PROVIDER_CARD_SLOT = 'conversation.input.model.provider-card'
+
+    const PROVIDER_CARD_KEY = '@huai_xin/dsh-workbuddy'
+
+    /**
+     * The accent this card lends to the picker's shell.
+     *
+     * Every card in that list shares one accent variable (`--dmp-accent`, the
+     * brand blue). Declaring this plugin's teal on the card root turns the
+     * selected row, the tab underline and the tinted details into this card's
+     * own colour — the identity is defined here, not in the picker.
+     */
+    const PROVIDER_CARD_ACCENT = '#12bfa0'
+
+    /**
+     * Styles for the contributed card.
+     *
+     * The card reuses the picker's own `dmp-*` shell (header, fold control, rows),
+     * because it replaces one of that list's cards and has to read as one. What
+     * this plugin adds is `wb-pick-*`: the deployment tabs, the account line, the
+     * renewal, and the row decoration. Colours come from the picker's accent
+     * variable where one exists, so the two lists agree without a shared build.
+     */
+    const PICK_CSS = `
+.wb-pick-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 112px));
+  justify-content: center; gap: 10px; padding: 2px 10px 0; margin-bottom: 2px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1); }
+.wb-pick-tabcol { position: relative; display: flex; flex-direction: column;
+  align-items: center; gap: 2px; padding-bottom: 6px; }
+.wb-pick-tabcol-on::after { content: ''; position: absolute; left: 0; right: 0;
+  bottom: -1px; height: 2px; border-radius: 1px; background: var(--dmp-accent, #12bfa0); }
+.wb-pick-tab { width: 100%; padding: 3px 0 2px; border: 0; background: transparent;
+  text-align: center; font: inherit; font-size: 13px; letter-spacing: .02em;
+  cursor: pointer; color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.wb-pick-tabcol-on .wb-pick-tab { color: var(--dsw-alias-label-primary); font-weight: 600; }
+.wb-pick-tab:focus-visible { outline: 2px solid var(--dsw-alias-border-l2);
+  outline-offset: -2px; }
+.wb-pick-account { display: flex; align-items: center; gap: 5px; min-height: 16px;
+  font-size: 10.5px; font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.wb-pick-account-solo { padding: 0 8px 4px; }
+.wb-pick-login { padding: 1px 10px; border: 0; border-radius: 4px; cursor: pointer;
+  font: inherit; font-size: 10.5px; font-weight: 600; color: #fff;
+  background: var(--dmp-accent, #12bfa0); }
+.wb-pick-login:hover:not(:disabled) { filter: brightness(1.08); }
+.wb-pick-login:disabled { opacity: .6; cursor: default; }
+.wb-pick-refresh { display: inline-flex; align-items: center; justify-content: center;
+  padding: 1px; border: 0; border-radius: 4px; background: transparent;
+  cursor: pointer; color: inherit; }
+.wb-pick-refresh:hover:not(:disabled) { color: var(--dsw-alias-label-primary); }
+.wb-pick-refresh:disabled { cursor: default; }
+.wb-pick-renew { flex: none; padding: 0 7px; border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 4px; background: transparent; cursor: pointer; font: inherit;
+  font-size: 10px; letter-spacing: .02em;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.wb-pick-renew:hover:not(:disabled) { color: var(--dsw-alias-label-primary);
+  border-color: var(--dsw-alias-border-l3, var(--dsw-alias-border-l2)); }
+.wb-pick-renew:disabled { opacity: .6; cursor: default; }
+.wb-pick-dot { flex: none; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--dsw-alias-state-idle-primary); }
+.wb-pick-dot[data-tone="idle"] { background: var(--dsw-alias-state-success-primary); }
+.wb-pick-dot[data-tone="busy"] { background: var(--dsw-alias-state-warn-primary); }
+.wb-pick-dot[data-tone="congested"] { background: var(--dsw-alias-state-error-primary); }
+.wb-pick-tail { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 11px; line-height: 17px;
+  font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-secondary); }
+.wb-pick-tail-rate { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.wb-pick-tail-pending { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.wb-pick-tail-pill { padding: 0 7px; border-radius: 999px; font-weight: 500;
+  background: color-mix(in srgb, currentColor 14%, transparent); }
+.wb-pick-tail-accent { color: var(--dmp-accent, #12bfa0); }
+.wb-pick-tail-bad { color: var(--dsw-alias-state-error-primary); }
+.wb-pick-tail-warn { color: var(--dsw-alias-state-warn-primary); }
+.wb-pick-tail-muted { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+.wb-pick-spin { animation: wb-pick-spin .9s linear infinite; }
+@keyframes wb-pick-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+`
+
+    /** Mainland first, then overseas — the order the two deployments are listed in. */
+    const PICK_REGION_ORDER = ['cn', 'intl']
+
+    /** The deployment a provider id names. */
+    const pickRegionOf = (providerId) => {
+      const id = String(providerId ?? '')
+      const at = id.lastIndexOf('/')
+      return at > 0 ? id.slice(at + 1) : undefined
+    }
+
+    // The card data is shared by the v1 whole-card and v2 body-only contracts.
+    // The picker owns the v2 shell; this plugin still owns its account and load data.
+    function useCardSnapshot(state, refresh) {
+      const [snapshot, setSnapshot] = React.useState(() => state?.getSnapshot?.() ?? EMPTY_SNAPSHOT)
+      React.useEffect(() => {
+        if (state === undefined || state === null) return undefined
+        setSnapshot(state.getSnapshot())
+        const off = state.subscribe(setSnapshot)
+        if (refresh) {
+          try { void state.refresh?.().catch(() => undefined) } catch { /* periodic refresh remains */ }
+        }
+        return () => { if (typeof off === 'function') off() }
+      }, [state, refresh])
+      return snapshot
+    }
+
+    function useCardActions() {
+      const [busy, setBusy] = React.useState('')
+      const run = async (key, action) => {
+        if (busy === key) return
+        setBusy(key)
+        try { await action() } catch { /* keep optional card actions contained */ } finally { setBusy('') }
+      }
+      return [busy, run]
+    }
+
+    // Draw the refresh glyph instead of relying on the platform's text font.
+    // The old picker used this exact 12px circular arrow; keeping it as SVG makes
+    // the balance action align identically on Windows and macOS.
+    function refreshIcon(h, spinning) {
+      return h('svg', {
+        className: `wb-pick-refresh-icon${spinning ? ' wb-pick-spin' : ''}`,
+        viewBox: '0 0 16 16', width: 12, height: 12, 'aria-hidden': true
+      },
+        h('path', {
+          d: 'M13.2 8a5.2 5.2 0 1 1-1.6-3.75', fill: 'none', stroke: 'currentColor',
+          'stroke-width': 1.6, 'stroke-linecap': 'round'
+        }),
+        h('path', {
+          d: 'M13.4 2.4v2.8h-2.8', fill: 'none', stroke: 'currentColor',
+          'stroke-width': 1.6, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
+        }))
+    }
+
+    const creditsText = (entry) => typeof entry?.credits === 'number' && Number.isFinite(entry.credits)
+      ? (Number.isInteger(entry.credits) ? String(entry.credits) : entry.credits.toFixed(2)) : '—'
+    const busyDetail = (level, t) => level === 'idle' ? t('busyIdle')
+      : level === 'busy' ? t('busyBusyOfficial')
+        : level === 'congested' ? t('busyCongestedOfficial') : t('busyUnknown')
+    const verdictWord = (verdict, t) => t('state' + ({
+      'unusable': 'Dead', 'no permission': 'Denied', 'credentials rejected': 'Auth',
+      'out of credits': 'NoQuota', 'rate limited': 'Throttled'
+    }[verdict] ?? 'Unknown'))
+    const rateWord = (rate, t) => rate === 'free' ? t('freeModel')
+      : typeof rate === 'string' && rate.length > 0 && rate !== 'unknown' ? rate : t('busyUnknown')
+    const tailOf = (info, t) => {
+      if (info == null) return undefined
+      return info.verdict === undefined || info.verdict === 'available' || info.verdict === 'unknown'
+        ? rateWord(info.rate, t) : verdictWord(info.verdict, t)
+    }
+    const verdictTone = (verdict) => ['unusable', 'no permission', 'credentials rejected'].includes(verdict)
+      ? 'bad' : ['out of credits', 'rate limited'].includes(verdict) ? 'warn' : 'muted'
+    const regionOf = (published, group) => published[group.id]?.region ?? pickRegionOf(group.id)
+    const regionLabel = (published, group, t) => regionOf(published, group) === 'cn' ? t('regionCn')
+      : regionOf(published, group) === 'intl' ? t('regionIntl') : (group.name ?? group.id)
+
+    function useCardView(props, snapshot) {
+      const published = snapshot?.providers ?? {}
+      const sections = Array.isArray(props.sections) ? props.sections : []
+      const known = new Set(sections.map((section) => section.group.id))
+      const extras = props.searching ? [] : Object.entries(published).filter(([id]) => !known.has(id)).map(([id, entry]) => ({
+        group: { id, name: entry?.displayName || id, models: [] }, models: []
+      }))
+      const all = [...sections, ...extras].map((section, index) => ({ section, index,
+        rank: (() => {
+          const at = PICK_REGION_ORDER.indexOf(regionOf(published, section.group))
+          return at === -1 ? PICK_REGION_ORDER.length : at
+        })() }))
+        .sort((a, b) => a.rank - b.rank || a.index - b.index).map((item) => item.section)
+      const activeGroupId = all.some((section) => section.group.id === props.activeGroupId)
+        ? props.activeGroupId : all[0]?.group.id
+      return { published, all, activeGroupId, searching: props.searching === true, folded: props.folded === true }
+    }
+
+    const cardPending = (snapshot, published, all, group) => snapshot != null && published[group.id] === undefined &&
+      (all.length > 1 || all.some((other) => published[other.group.id] !== undefined))
+
+    function accountRow({ h, t, state, group, solo, published, snapshot, all, busy, run }) {
+      const entry = published[group.id]
+      const cls = 'wb-pick-account' + (solo ? ' wb-pick-account-solo' : '')
+      if (entry == null) {
+        if (snapshot == null || (all.length === 1 && Object.keys(published).length === 0)) return null
+        return h('div', { key: 'account', className: cls }, h('span', { className: 'wb-pick-tail wb-pick-tail-pending' },
+          t('pickCredits') + ' ' + t('pickCreditsLoading')))
+      }
+      if (entry.loggedIn === false) {
+        const pending = busy === 'login:' + group.id
+        return h('div', { key: 'account', className: cls }, h('button', { type: 'button', className: 'wb-pick-login',
+          disabled: pending, onClick: () => void run('login:' + group.id, () => state?.login?.(group.id))
+        }, pending ? t('pickLoginPending') : t('pickLogin')))
+      }
+      const pending = busy === 'credits:' + group.id
+      return h('div', { key: 'account', className: cls },
+        h('span', { className: 'wb-pick-credits' }, t('pickCredits') + ' ' + creditsText(entry)),
+        h('button', { type: 'button', className: 'wb-pick-refresh', title: t('refreshCredits'),
+          'aria-label': t('refreshCredits'), disabled: pending,
+          onClick: () => void run('credits:' + group.id, () => state?.refreshCredits?.(group.id))
+        }, refreshIcon(h, pending)))
+    }
+
+    function rowDecoration({ h, t, group, model, published, snapshot, all }) {
+      const info = published[group.id]?.models?.[model.id]
+      const level = info?.busy
+      const pending = info === undefined && cardPending(snapshot, published, all, group)
+      const tone = info === undefined && pending === false ? undefined
+        : ['idle', 'busy', 'congested'].includes(level) ? level : 'unknown'
+      const tail = pending ? t('busyUnknown') : tailOf(info, t)
+      const calm = info != null && (info.verdict === undefined || info.verdict === 'available' || info.verdict === 'unknown')
+      const tailClass = tail === undefined ? undefined : pending ? 'wb-pick-tail wb-pick-tail-pending' : calm
+        ? (info.rate === 'free' ? 'wb-pick-tail wb-pick-tail-pill wb-pick-tail-accent' : 'wb-pick-tail wb-pick-tail-rate')
+        : 'wb-pick-tail wb-pick-tail-pill wb-pick-tail-' + verdictTone(info.verdict)
+      return {
+        leading: tone === undefined ? null : h('span', { key: 'dot', className: 'wb-pick-dot', 'data-tone': tone, title: busyDetail(level, t) }),
+        trailing: tail === undefined ? null : h('span', { key: 'tail', className: tailClass }, tail)
+      }
+    }
+
+    function renewButton({ h, t, state, all, published, busy, run, searching }) {
+      if (searching || !all.some((section) => published[section.group.id]?.loggedIn === true)) return null
+      const renewing = busy === 'renew:all'
+      return h('button', { key: 'renew', type: 'button', className: 'wb-pick-renew', disabled: renewing,
+        title: t('renewBothHint'), onClick: () => void run('renew:all', () => state?.renew?.(all.length === 1 ? all[0].group.id : undefined))
+      }, renewing ? t('renewing') : t('renewBoth'))
+    }
+
+    function cardBody({ h, t, props, published, all, activeGroupId, searching, state, snapshot, busy, run, sectionRenderer, rowRenderer }) {
+      const account = (group, solo) => accountRow({ h, t, state, group, solo, published, snapshot, all, busy, run })
+      const tabs = all.length > 1 && !searching ? h('div', { className: 'wb-pick-tabs' }, all.map((section) => {
+        const on = section.group.id === activeGroupId
+        return h('div', { key: section.group.id, className: 'wb-pick-tabcol' + (on ? ' wb-pick-tabcol-on' : '') },
+          h('button', { type: 'button', className: 'wb-pick-tab', 'aria-pressed': on,
+            onClick: () => props.onSelectSection?.(section.group.id) }, regionLabel(published, section.group, t)), account(section.group))
+      })) : null
+      const visible = tabs === null ? all : all.filter((section) => section.group.id === activeGroupId)
+      const labels = tabs === null && all.length > 1
+      const sections = visible.map((section) => {
+        const label = labels ? regionLabel(published, section.group, t) : null
+        const accountLine = labels ? account(section.group, true) : null
+        if (typeof sectionRenderer === 'function') return sectionRenderer(section, label, accountLine, rowRenderer)
+        return h('div', { key: section.group.id, className: 'dmp-card-section' },
+          label == null ? null : h('div', { className: 'dmp-card-section-label' }, label), accountLine,
+          section.models.length === 0 ? h('div', { className: 'dmp-card-empty' }, t('pickNoModels')) : null,
+          section.models.map((model) => rowRenderer(section.group, model)))
+      })
+      return [tabs, all.length === 1 ? account(all[0].group, true) : null, ...sections]
+    }
+
+    function ModelCardBody(props) {
+      const h = React.createElement
+      const t = typeof props.wbT === 'function' ? props.wbT : (key) => key
+      const state = props.state
+      const snapshot = useCardSnapshot(state, true)
+      const [busy, run] = useCardActions()
+      const { published, all, activeGroupId, searching } = useCardView(props, snapshot)
+      const row = (group, model, decoration) => props.renderRow?.(group, model, decoration)
+      const sectionRenderer = (section, label, account, renderRow) => props.renderSection?.(section, {
+        label, showEmpty: section.models.length === 0,
+        children: [account, ...section.models.map((model) => renderRow(section.group, model,
+          rowDecoration({ h, t, group: section.group, model, published, snapshot, all })))] })
+      const body = cardBody({ h, t, props, published, all, activeGroupId, searching, state, snapshot, busy, run, sectionRenderer, rowRenderer: row })
+      return h('div', { className: 'wb-pick-body', style: { '--dmp-accent': PROVIDER_CARD_ACCENT } }, body)
+    }
+
+    function ModelCardHead(props) {
+      const h = React.createElement
+      const t = typeof props.wbT === 'function' ? props.wbT : (key) => key
+      const snapshot = useCardSnapshot(props.state, false)
+      const [busy, run] = useCardActions()
+      const { published, all, searching } = useCardView(props, snapshot)
+      return renewButton({ h, t, state: props.state, all, published, busy, run, searching })
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -1995,6 +2272,44 @@ window.__ModuleLoader__.load({
             order: 16,
             label: () => t('section')
           }, (props) => h(WorkBuddySettings, { ...props, t })))
+
+          // The card this plugin contributes to the model list of a picker-style
+          // plugin. The picker declares the child slot and hands over each card's
+          // data; a keyed slot matches on `key`, so this bundle claims its own
+          // package prefix and every deployment it registers shares one card.
+          //
+          // Optional in both directions: a host without a picker simply never
+          // offers the slot, and a picker without this plugin draws its plain card.
+          try {
+            if (typeof ctx.slots.inject === 'function' && typeof document !== 'undefined' && document !== null && typeof document.createElement === 'function') {
+              const style = document.createElement('style')
+              style.dataset.dshWorkbuddy = 'picker-card'
+              style.textContent = PICK_CSS
+              document.head?.appendChild(style)
+              if (typeof ctx.effect === 'function') {
+                ctx.effect(() => () => { style.remove?.() }, 'dsh-workbuddy: picker card styles')
+              }
+            }
+            // `wbT` rather than `t`: the picker's own owner props carry a `t` of its
+            // dictionary, and owner props override injected ones.
+            const registerCard = (key, component) => ctx.slots.register({
+              name: PROVIDER_CARD_SLOT,
+              key,
+              inject: () => ({ state: stateService, wbT: t })
+            }, (props) => h(component, props))
+            ctx.slots.inject(PROVIDER_CARD_SLOT, () => {
+              // Two keys in one slot: the picker draws the frame and takes the body,
+              // plus an optional renewal accessory in the header.
+              const offs = [
+                registerCard(PROVIDER_CARD_KEY + '#body', ModelCardBody),
+                registerCard(PROVIDER_CARD_KEY + '#head', ModelCardHead)
+              ]
+              return () => { for (const off of offs) if (typeof off === 'function') off() }
+            })
+            report('picker-card-registered')
+          } catch (failure) {
+            report(`picker-card-failed: ${failure instanceof Error ? failure.message : String(failure)}`)
+          }
 
           // Optional integration surface for a selector-style plugin: the enabled models,
           // their busy level and rate, plus the account's login state and balance, with

@@ -17,7 +17,7 @@ import { join } from 'node:path'
 process.env.DSH_HOME = join(tmpdir(), 'dsh-workbuddy-credits-test')
 rmSync(process.env.DSH_HOME, { recursive: true, force: true })
 
-const { runAutoClaim } = await import('../../src/account/credits.js')
+const { readBalances, runAutoClaim } = await import('../../src/account/credits.js')
 const { setCredential, readCredential } = await import('../../src/core/paths.js')
 const { REGIONS } = await import('../../src/core/regions.js')
 const { slotFor, PRIMARY_ACCOUNT } = await import('../../src/account/pool.js')
@@ -41,10 +41,19 @@ setCredential(intl.metaRef, JSON.stringify({ refreshToken: 'r3', expiresAt: now 
 
 /** Every claim request, with the bearer token it carried. */
 const claims = []
+let failBalanceToken = ''
 globalThis.fetch = async (url, init = {}) => {
   const target = String(url)
+  const token = String(init.headers?.Authorization ?? '')
+  if (target.includes('/billing/meter/get-user-resource')) {
+    if (token === failBalanceToken) return new Response(JSON.stringify({ code: 9, msg: 'temporary failure' }), { status: 503 })
+    const amount = token === 'Bearer primary.token.value' ? '0' : '32.5'
+    const account = { Status: 0, ExpiredTime: '', CycleCapacityRemainPrecise: amount }
+    if (token === 'Bearer second.token.value') account.AccountAttributes = [{ Key: 'grantSource', Value: 'daily_checkin' }]
+    return new Response(JSON.stringify({ code: 0, data: { Response: { Data: { Accounts: [account] } } } }), { status: 200 })
+  }
   if (target.includes('/billing/meter/daily-checkin')) {
-    claims.push({ url: target, token: String(init.headers?.Authorization ?? '') })
+    claims.push({ url: target, token })
     return new Response(JSON.stringify({ code: 0, data: { credit: 50, streak_days: 4 } }), { status: 200 })
   }
   throw new Error(`unexpected fetch: ${target}`)
@@ -81,4 +90,14 @@ assert.equal(claims.length, 2)
 assert.equal(again.length, 2)
 assert.ok(claims.every((entry) => !entry.url.includes('workbuddy.ai')), 'the overseas deployment is not claimed')
 
-console.log('credits.mjs: OK — every pooled account is claimed on its own credentials, outcomes are remembered per account, and a deployment without a check-in endpoint is skipped')
+// A true zero is still a known account; one failed sibling does not erase the other balance.
+const snapshot = await readBalances(ctx, cn)
+assert.deepEqual(snapshot.accounts.map((entry) => entry.id), [PRIMARY_ACCOUNT, 'acc-b'])
+assert.deepEqual(snapshot.summary, { supported: true, ok: true, total: 32.5, daily: 32.5, accounts: 2 })
+assert.equal(snapshot.accounts[0].credits.total, 0, 'zero remains a successful read')
+failBalanceToken = 'Bearer second.token.value'
+const partial = await readBalances(ctx, cn)
+assert.deepEqual(partial.summary, { supported: true, ok: true, total: 0, daily: 0, accounts: 1 })
+assert.equal(partial.accounts[1].credits.ok, false, 'the failed account retains its own error')
+failBalanceToken = ''
+console.log('credits.mjs: OK — account-scoped claims and balances preserve zero, aggregate known accounts, isolate failures, and skip unsupported check-in')

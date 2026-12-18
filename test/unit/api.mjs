@@ -194,6 +194,12 @@ assert.equal(cn.checkin.todayCheckedIn, false)
 assert.equal(cn.checkin.streakDays, 3)
 assert.equal(cn.checkin.weekProgress.length, 7)
 assert.ok(meterRequests >= 1, 'the balance must be read for a signed-in account')
+const creditsRefresh = await call('GET', '/workbuddy/credits?region=cn&account=primary')
+assert.equal(creditsRefresh.status, 200)
+assert.equal(creditsRefresh.json.credits.total, cn.credits.total, 'single-account refresh returns the canonical deployment total')
+assert.deepEqual(creditsRefresh.json.accounts.map((entry) => entry.id), ['primary'], 'the refresh response carries the account rows used for its total')
+const defaultCreditsRefresh = await call('GET', '/workbuddy/credits?region=cn')
+assert.equal(defaultCreditsRefresh.json.account, 'primary', 'the legacy selected-account field remains populated without an account query')
 
 // The international deployment has no check-in endpoint.
 assert.equal(withToken.json.regions[1].checkin, null)
@@ -246,27 +252,10 @@ await call('GET', '/workbuddy/models?region=cn')
 await call('GET', '/workbuddy/state')
 assert.equal(topologyNotices.length, beforeRead, 'plain reads do not notify')
 
-// A login notifies **when the token arrives**, not when the request returns.
-//
-// `beginLogin` answers immediately with a pending flag; the real token lands later in a poll,
-// so the notification has to live in the `onSuccess` callback. The reported bug was a freshly
-// signed-in account whose models stayed invisible until something else notified the picker —
-// the log showed the account signing in and its models arriving, with the notice only ever
-// appearing at logout.
-//
-// Asserted against the source rather than by calling the route: a real `/login` starts an
-// authorization flow (and its listener), which an offline unit test must not do.
+// The HTTP entry point delegates the post-login effects to the behavior-tested module.
 {
   const source = readFileSync(new URL('../../src/panel/api.js', import.meta.url), 'utf8')
-  const start = source.indexOf('onSuccess: (')
-  assert.ok(start > 0, 'the login route supplies an onSuccess callback')
-  const body = source.slice(start, source.indexOf('})', start))
-  assert.match(body, /invalidateCatalog\(\)/, 'the completed login invalidates the cached catalog')
-  assert.match(body, /notifyModelTopology\(ctx\)/, 'and notifies the picker, which caches its list')
-  // 添加账号 decides the account id when the token arrives, so everything after the login
-  // has to key off the account that was written rather than the one the request named.
-  assert.match(body, /stored\.account/, 'the callback acts on the account that was actually written')
-  assert.match(body, /slotFor\(region, stored\.account\)/, 'and builds that account\'s slot from it')
+  assert.match(source, /onSuccess: \(stored\) => \{\s+void completeLogin\(ctx, \{ region, stored, adapter: adapters\[region\.id\] \}\)/, 'the panel login callback delegates without awaiting onboarding')
 }
 
 // 添加账号 refreshes by itself: the region-level `pending` is answered from the in-flight

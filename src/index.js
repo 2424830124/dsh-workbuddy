@@ -19,7 +19,8 @@ import { WorkBuddyAdapter } from './llm/adapter.js'
 import { registerWorkbuddyApi } from './panel/api.js'
 import { REFRESH_BOOT_DELAY_MS, REFRESH_INTERVAL_MS, accountOf, beginLogin, logoutRegion, poolStatus, refreshRegion, slotKey } from './account/auth.js'
 import { runSweep, sweepDue } from './catalog/availability.js'
-import { claimDailyCheckin, runAutoClaim } from './account/credits.js'
+import { runAutoClaim } from './account/credits.js'
+import { completeLogin } from './account/onboarding.js'
 import { msUntilNextMidnight } from './core/http.js'
 import { readPrefs } from './catalog/model-prefs.js'
 import { accountSlots, slotFor } from './account/pool.js'
@@ -54,23 +55,8 @@ async function executeCommand(ctx, adapters, invocation) {
     for (const region of regions) {
       try {
         const result = await beginLogin(ctx, slotFor(region), {
-          onSuccess: async (stored) => {
-            adapters[region.id]?.invalidateCatalog()
-            // Same as the panel route: the token arrives after this request has answered, and
-            // the picker caches its catalog until it hears the topology event.
-            notifyModelTopology(ctx)
-            // The account to sweep is the one the poll just wrote, not the one this command
-            // started with: `/workbuddy login` can add a second account, and probing the
-            // primary would leave the new one with no verdicts of its own.
-            const slot = slotFor(region, stored.account)
-            // The availability ledger belongs to the account, so a new login starts with
-            // no verdicts: probe this account once, which is how "which models can this
-            // account use" gets answered (the catalog itself stays shared).
-            void probeAccount(slot)
-            // A fresh account usually has today's check-in waiting.
-            void claimDailyCheckin(ctx, slot).then(async (outcome) => {
-              if (outcome.claimed) ctx.logger.info(`[workbuddy] ${region.id}: 登录后签到成功，获得 ${outcome.credit ?? 0} 积分`)
-            }).catch(() => {})
+          onSuccess: (stored) => {
+            void completeLogin(ctx, { region, stored, adapter: adapters[region.id] })
           }
         })
         lines.push(`${region.label}：${result.pending ? '已有登录在进行中' : '已打开授权页面'}`)
@@ -269,29 +255,6 @@ export function apply(ctx) {
   // run every time the panel opens (its probe never generates), the
   // international one once a day (its probe costs a token per model).
   const AVAILABILITY_BOOT_DELAY_MS = 45_000
-  /**
-   * Probe every model once for one account.
-   *
-   * The verdicts belong to the account, so it is probed per account rather than once per
-   * deployment: a second account may well be allowed models the first one is denied.
-   */
-  const probeAccount = async (slot) => {
-    const adapter = adapters[slot.id]
-    if (adapter === undefined) return
-    try {
-      adapter.invalidateCatalog()
-      const entries = await adapter.models()
-      if (entries.length === 0) return
-      const result = await runSweep(ctx, slot, entries.map((entry) => entry.id), { manual: true })
-      if (result.skipped === true) return
-      const counts = new Map()
-      for (const verdict of result.results) counts.set(verdict.state, (counts.get(verdict.state) ?? 0) + 1)
-      ctx.logger.info(`[workbuddy] ${slotKey(slot)}: 登录后可用性检测完成 ${result.results.length} 个 — ${[...counts.entries()].map(([state, count]) => `${state} ${count}`).join(' / ')}`)
-      notifyModelTopology(ctx)
-    } catch (error) {
-      ctx.logger.warn(`[workbuddy] ${slotKey(slot)}: 登录后可用性检测失败 — ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
   const availabilityTimer = setTimeout(() => {
     for (const id of REGION_IDS) {
       const region = REGIONS[id]

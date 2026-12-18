@@ -29,12 +29,13 @@ assert.ok(definition, 'client.js must call window.__ModuleLoader__.load')
 assert.equal(definition.id, '@huai_xin/dsh-workbuddy')
 
 // ---------------------------------------------------------------------------
-// A React small enough to be obviously correct, big enough to run the panel:
-// state updates re-render, effects run once, and the driver settles the tree by
-// awaiting microtasks the way the browser would.
+// A React small enough to run the panel: state updates re-render, effects wait
+// until after the component body, and the driver yields to the event loop so
+// pending requests can settle between renders.
 // ---------------------------------------------------------------------------
 
 const elements = []
+const stateWrites = []
 
 function createRoot() {
   const slots = []
@@ -57,6 +58,7 @@ function createRoot() {
       const slot = slots[at]
       return [slot.value, (next) => {
         slot.value = typeof next === 'function' ? next(slot.value) : next
+        stateWrites.push(slot.value)
         schedule()
       }]
     },
@@ -81,8 +83,20 @@ function createRoot() {
     }
   }
 
-  /** Render until the tree stops changing, letting pending promises resolve. */
+  /**
+   * Render until the tree stops changing, letting pending promises resolve.
+   *
+   * Hook slots belong to a component INSTANCE: rendering a different component
+   * from the same cursor would read the previous one's slots, so the store is
+   * cleared when the component identity changes. (The card below is a second
+   * component in this suite, rendered after the settings panel.)
+   */
+  let mounted = null
   const render = async (component, props) => {
+    if (component !== mounted) {
+      slots.length = 0
+      mounted = component
+    }
     for (let pass = 0; pass < 12; pass += 1) {
       cursor = 0
       dirty = false
@@ -144,8 +158,19 @@ module.apply({
   }
 })
 
-assert.deepEqual(injected, ['settings.section'])
-assert.equal(registrations.length, 1)
+assert.deepEqual(injected, ['settings.section', 'conversation.input.model.provider-card'],
+  'the settings panel and the model card are each offered exactly once')
+const settingsRegistration = registrations.find((entry) => entry.options.name === 'settings.section')
+const cardEntries = registrations.filter((entry) => entry.options.name === 'conversation.input.model.provider-card')
+const bodyRegistration = cardEntries.find((entry) => entry.options.key === '@huai_xin/dsh-workbuddy#body')
+const headRegistration = cardEntries.find((entry) => entry.options.key === '@huai_xin/dsh-workbuddy#head')
+const cardRegistration = bodyRegistration
+assert.ok(bodyRegistration !== undefined, 'the v2 body entry is registered')
+assert.ok(headRegistration !== undefined, 'the v2 header accessory entry is registered')
+assert.deepEqual(cardEntries.map((entry) => entry.options.key), [
+  '@huai_xin/dsh-workbuddy#body', '@huai_xin/dsh-workbuddy#head'
+], 'only v2 body and optional head entries are registered')
+assert.equal(registrations.length, 3)
 assert.equal(registrations[0].options.name, 'settings.section')
 assert.equal(registrations[0].options.id, 'workbuddy')
 assert.equal(typeof registrations[0].options.label, 'function')
@@ -321,15 +346,16 @@ const Panel = wrapper.type
 assert.equal(typeof Panel, 'function', 'the slot renders the panel component')
 
 /** Answer `/state`, `/models`, `/busy` and `/availability` the way the Host does. */
-function installFetch({ state, models: modelAnswer, busy, fail = false }) {
+function installFetch({ state, models: modelAnswer, busy, credits: creditsAnswer, fail = false }) {
   const calls = []
   globalThis.fetch = async (url) => {
     const href = String(url)
     calls.push(href)
     if (fail) throw new Error('offline')
-    const body = href.includes('/models') ? { models: modelAnswer ?? [] }
-      : href.includes('/busy') ? { levels: busy ?? {} }
-        : state
+    const body = href.includes('/credits') ? creditsAnswer ?? state
+      : href.includes('/models') ? { models: modelAnswer ?? [] }
+        : href.includes('/busy') ? { levels: busy ?? {} }
+          : state
     return { ok: true, status: 200, json: async () => body }
   }
   return calls
@@ -482,9 +508,9 @@ const hasClass = (node, name) => String(node.props?.className ?? '').split(/\s+/
 
 // A model switch must cost one request.
 //
-// `/state` answers with the balance and check-in state, which costs two upstream round trips
-// per deployment — 346 ms measured — and the click felt it because the panel used to re-read
-// the whole state (and the catalog) to learn one boolean.
+// `/state` also refreshes each signed-in account's balance and check-in state, so the click
+// would trigger unnecessary upstream reads if the panel reloaded it (and the catalog) to learn
+// one boolean.
 {
   const calls = installFetch({ state: signedInState, models, busy: { hy3: 'busy' } })
   const tree = await renderPanel()
@@ -662,6 +688,27 @@ assert.ok(textsOf(failedTree).some((text) => text.includes('offline')), 'a faile
   assert.ok(pooledText.includes('示例小号'))
   assert.ok(pooledText.includes('1234.50'), 'and the figure at the top is the total the host summed')
   assert.ok(pooledText.includes('1000.50') && pooledText.includes('234'), 'each account shows its own balance')
+
+  const creditCalls = installFetch({
+    state: twoAccounts,
+    credits: {
+      credits: { supported: true, ok: true, total: 99.5, daily: 5, accounts: 2 },
+      accounts: [
+        { id: 'primary', credits: { ok: true, total: 30, daily: 0 } },
+        { id: 'acc-2', credits: { ok: true, total: 69.5, daily: 5 } }
+      ]
+    }
+  })
+  const secondRow = nodesOf(pooledTree).find((node) => hasClass(node, 'wb-acct') && node.props.key === 'cn:acc-2')
+  const refreshAccount = nodesOf(secondRow).find((node) => hasClass(node, 'wb-icon-btn') && node.props['aria-label'] === '刷新积分')
+  const callsBeforeRefresh = creditCalls.length
+  await refreshAccount.props.onClick()
+  assert.ok(creditCalls.some((url) => url.includes('/credits?region=cn&account=acc-2')), 'an account refresh asks the host for the selected row')
+  assert.deepEqual(creditCalls.slice(callsBeforeRefresh), ['/workbuddy/credits?region=cn&account=acc-2'], `refresh must apply its full response instead of falling back to /state: ${creditCalls.slice(callsBeforeRefresh).join('|')}`)
+  assert.ok(stateWrites.some((value) => value?.regions?.[0]?.credits?.total === 99.5), `refresh state update should write the host summary; observed ${stateWrites.map((value) => value?.regions?.[0]?.credits?.total).join(',')}`)
+  const refreshedState = stateWrites.find((value) => value?.regions?.[0]?.credits?.total === 99.5)
+  assert.ok(refreshedState, 'the deployment total comes directly from the host response')
+  assert.deepEqual(refreshedState.regions[0].accounts.map((entry) => entry.credits.total), [30, 69.5], 'all account balances come from the same host snapshot')
 }
 
 // 7) A login waiting for the browser is a fact about the HOST — it minted the link and it runs
@@ -747,4 +794,186 @@ assert.ok(textsOf(failedTree).some((text) => text.includes('offline')), 'a faile
   assert.notEqual(service.getSnapshot(), before, 'a selector sees the renewal instead of waiting for the timer')
 }
 
-console.log('client.mjs: OK — registration, dictionaries, five full panel renders, account counts, same-name ordering, waiting-login callout, snapshot refresh after a manual renewal, and token units verified')
+
+// ---------------------------------------------------------------------------
+// The model card this plugin contributes to a picker
+// ---------------------------------------------------------------------------
+// The picker owns the list and declares `conversation.input.model.provider-card`;
+// this bundle claims its own package prefix and draws the card that carries the
+// balance, the sign-in entry, the renewal and the row decoration. The picker hands
+// over the card's data and the callbacks that act on it — everything below is that
+// contract exercised from this side, so a renamed prop or a lost action is a broken
+// card in the app rather than a silent fallback to the picker's plain one.
+{
+  const slot = cardRegistration.options
+  const cn = '@huai_xin/dsh-workbuddy/cn'
+  const intl = '@huai_xin/dsh-workbuddy/intl'
+  const sections = [
+    { group: { id: cn, name: 'WorkBuddy (Mainland)', models: [] }, models: [
+      { id: 'hy3', name: 'Hy3' },
+      { id: 'glm-5.0', name: 'GLM-5.0' }
+    ] },
+    { group: { id: intl, name: 'WorkBuddy (Overseas)', models: [] }, models: [
+      { id: 'hy3', name: 'Hy3' }
+    ] }
+  ]
+
+  // The service the card reads is the one this plugin provides, so the test drives
+  // the same observable a consumer would.
+  const service = provided.get('@huai_xin/dsh-workbuddy/state')
+  const owner = (overrides) => ({
+    version: 2,
+    cardKey: '@huai_xin/dsh-workbuddy',
+    sections,
+    activeGroupId: undefined,
+    searching: false,
+    selection: { provider: cn, model: 'hy3' },
+    wbT: (key) => ({ regionCn: '大陆版', regionIntl: '海外版', pickCredits: '积分', busyBusyOfficial: '轻微拥堵' })[key] ?? key,
+    onSelectSection: () => {},
+    onSelectModel: () => {},
+    renderSection: (section, options) => React.createElement('div', { key: section.group.id, className: 'dmp-card-section' },
+      options.label == null ? null : React.createElement('div', { className: 'dmp-card-section-label' }, options.label),
+      options.children),
+    renderRow: (group, model, decoration = {}) => React.createElement('button', {
+      key: group.id + ':' + model.id, type: 'button', role: 'option', 'aria-selected': group.id === cn && model.id === 'hy3',
+      onClick: () => overrides.onSelectModel?.(group, model)
+    }, decoration.leading, model.name, decoration.trailing),
+    ...overrides
+  })
+  const propsFor = (overrides) => ({ ...slot.inject(), ...owner(overrides) })
+  const element = cardRegistration.component(propsFor({}))
+  const Card = element.type
+  assert.equal(typeof Card, 'function', 'the registered component renders the card')
+
+  installFetch({ state: signedInState, models, busy: { hy3: 'busy' } })
+  await service.refresh()
+  const tree = await render(Card, propsFor({}))
+  const texts = textsOf(tree)
+
+  // The body leaves the shared frame and accessible group to the picker.
+  assert.ok(hasClass(tree, 'wb-pick-body'), 'it contributes only its body')
+  assert.equal(hasClass(tree, 'dmp-card'), false, 'it does not redraw the shared shell')
+  assert.equal(tree.props.style?.['--dmp-accent'], '#12bfa0',
+    'the body declares the plugin accent consumed by the picker shell')
+  for (const expected of ['大陆版', '海外版', '积分', 'Hy3', 'GLM-5.0']) {
+    assert.ok(texts.includes(expected) || texts.some((text) => text.startsWith(expected)),
+      `the card renders ${expected}`)
+  }
+
+  // One tab per deployment, the first one showing its rows only.
+  const tabs = nodesOf(tree).filter((node) => hasClass(node, 'wb-pick-tab'))
+  assert.deepEqual(tabs.map((node) => textsOf(node).join('')), ['大陆版', '海外版'])
+  assert.deepEqual(tabs.map((node) => node.props['aria-pressed']), [true, false],
+    'the mainland deployment is the one showing first')
+  assert.equal(nodesOf(tree).filter((node) => node.props?.role === 'option').length, 2,
+    'only the deployment on screen renders its rows')
+
+  // The account line: the balance for a signed-in deployment, a sign-in entry for a
+  // signed-out one. The renewal is rendered by the separate head entry below.
+  const credits = nodesOf(tree).filter((node) => hasClass(node, 'wb-pick-credits'))
+  assert.ok(credits.length >= 1, 'a signed-in deployment shows its balance')
+  assert.ok(textsOf(credits[0]).join('').includes('积分'), 'and the line says what the number is')
+  const refresh = nodesOf(tree).find((node) => hasClass(node, 'wb-pick-refresh'))
+  assert.equal(refresh?.props['aria-label'], propsFor({}).wbT('refreshCredits'), 'the balance action keeps its accessible label')
+  const refreshIcon = nodesOf(refresh).find((node) => node.type === 'svg')
+  assert.equal(refreshIcon?.props.viewBox, '0 0 16 16', 'the balance action uses the stable SVG refresh glyph')
+  assert.equal(nodesOf(refreshIcon).filter((node) => node.type === 'path').length, 2,
+    'the refresh glyph has the circular arrow paths')
+
+  const head = headRegistration.component(propsFor({}))
+  const headTree = await render(head.type, head.props)
+  assert.ok(nodesOf(headTree).some((node) => hasClass(node, 'wb-pick-renew')),
+    'the separate head entry contributes renewal when accounts are signed in')
+
+
+  // Rows are decorated from the snapshot: a load dot plus a price, and a verdict
+  // instead of the price when the model cannot be called.
+  const dots = nodesOf(tree).filter((node) => hasClass(node, 'wb-pick-dot'))
+  assert.deepEqual(dots.map((node) => node.props['data-tone']), ['busy'],
+    'a row the plugin publishes a load for carries it; a model it does not offer stays plain')
+  assert.deepEqual(dots.map((node) => node.props.title), ['轻微拥堵'],
+    'the tooltip names the degree the colour carries')
+  const tails = nodesOf(tree).filter((node) => hasClass(node, 'wb-pick-tail'))
+  assert.ok(tails.length >= 1, 'a decorated row carries a tail')
+  assert.ok(textsOf(tails[0]).join('').length > 0, 'and the tail says something')
+
+  // Picking a row submits the exact provider id it came from: the card never
+  // invents a provider, it hands back the group it was given.
+  const picked = []
+  const pickTree = await render(Card, propsFor({ onSelectModel: (group, model) => picked.push([group.id, model.id]) }))
+  const row = nodesOf(pickTree).find((node) => node.props?.role === 'option' && node.props?.key === `${cn}:glm-5.0`)
+  assert.equal(typeof row?.props.onClick, 'function', 'a row is a button')
+  row.props.onClick()
+  assert.deepEqual(picked, [[cn, 'glm-5.0']], 'the pick carries the provider and model ids')
+
+  // Switching the tab asks the picker to change the section; the card does not keep
+  // that state itself, so a re-render with the new id shows the other deployment.
+  const sectionCalls = []
+  const switchTree = await render(Card, propsFor({ onSelectSection: (id) => sectionCalls.push(id) }))
+  nodesOf(switchTree).filter((node) => hasClass(node, 'wb-pick-tab'))[1].props.onClick()
+  assert.deepEqual(sectionCalls, [intl], 'the tab reports the deployment it wants')
+
+  const overseas = await render(Card, propsFor({ activeGroupId: intl }))
+  const overseasOptions = nodesOf(overseas).filter((node) => node.props?.role === 'option')
+  assert.deepEqual(overseasOptions.map((node) => node.props.key), [`${intl}:hy3`],
+    'the second tab lists that deployment and nothing else')
+
+  // A search hides the tab strip and lists every deployment's matches instead, with
+  // a caption saying which deployment each row came from.
+  const searchingTree = await render(Card, propsFor({ searching: true }))
+  assert.equal(nodesOf(searchingTree).filter((node) => hasClass(node, 'wb-pick-tabs')).length, 0,
+    'the tab strip is gone while searching')
+  assert.ok(nodesOf(searchingTree).filter((node) => hasClass(node, 'dmp-card-section-label')).length >= 1,
+    'a caption says which deployment a row came from')
+  // The balance used to ride on the tab strip, so filtering made it vanish on
+  // exactly the card that has two deployments to compare. Each section keeps it.
+  assert.equal(nodesOf(searchingTree).filter((node) => hasClass(node, 'wb-pick-account')).length, 2,
+    'each deployment keeps its account line while searching')
+  assert.ok(textsOf(searchingTree).join(' ').includes('1234.50'),
+    'and that line still carries the balance')
+
+  // A deployment the catalogue does not list yet — credentials arrived, models have
+  // not — still gets its tab and its account line instead of vanishing.
+  {
+    const gapTree = await render(Card, propsFor({
+      sections: [{ group: { id: cn, name: 'WorkBuddy (Mainland)', models: [] }, models: [{ id: 'hy3', name: 'Hy3' }] }]
+    }))
+    const gapTabs = nodesOf(gapTree).filter((node) => hasClass(node, 'wb-pick-tab'))
+    assert.equal(gapTabs.length, 2, 'both deployments keep their tab while the catalogue catches up')
+  }
+
+  // The v2 contribution is body-only. The picker supplies section and row
+  // renderers so the contributed content keeps the picker’s shared semantics.
+  {
+    const v2Props = {
+      ...propsFor({}),
+      renderSection: (section, options) => React.createElement('div', { key: section.group.id, className: 'dmp-card-section' },
+        options.label, options.children),
+      renderRow: (group, model, decoration) => React.createElement('button', {
+        key: `${group.id}:${model.id}`, role: 'option', 'aria-selected': group.id === cn && model.id === 'hy3',
+        onClick: () => v2Picked.push([group.id, model.id])
+      }, decoration.leading, model.name, decoration.trailing)
+    }
+    const v2Picked = []
+    const bodyElement = bodyRegistration.component(v2Props)
+    const bodyTree = await render(bodyElement.type, bodyElement.props)
+    assert.ok(hasClass(bodyTree, 'wb-pick-body'), 'v2 contributes only its own body wrapper')
+    assert.equal(hasClass(bodyTree, 'dmp-card'), false, 'the picker owns the card shell')
+    assert.equal(nodesOf(bodyTree).filter((node) => node.props?.role === 'option').length, 2,
+      'v2 delegates model rows to the picker renderer')
+    assert.equal(nodesOf(bodyTree).filter((node) => hasClass(node, 'wb-pick-tabs')).length, 1,
+      'the deployment tabs remain in the contributed body')
+    assert.ok(nodesOf(bodyTree).some((node) => hasClass(node, 'wb-pick-dot')),
+      'the plugin still supplies its load decoration')
+    const v2row = nodesOf(bodyTree).find((node) => node.props?.role === 'option' && node.props.key === `${cn}:hy3`)
+    v2row.props.onClick()
+    assert.deepEqual(v2Picked, [[cn, 'hy3']], 'the picker row renderer gets the right deployment and model')
+
+    const headElement = headRegistration.component(v2Props)
+    const headTree = await render(headElement.type, headElement.props)
+    assert.ok(nodesOf(headTree).some((node) => hasClass(node, 'wb-pick-renew')),
+      'the v2 header entry supplies the optional renewal accessory')
+  }
+}
+
+console.log('client.mjs: OK — registration, dictionaries, eight full panel renders, account counts and refresh, same-name ordering, waiting-login callout, snapshot refresh after a manual renewal, token units, and the contributed picker card verified')

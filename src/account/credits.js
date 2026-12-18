@@ -21,7 +21,7 @@
 import { accountOf, freshToken, readMeta, slotKey, usableSlot } from './auth.js'
 import { localDayKey, requestJson, responseCode, responseMessage } from '../core/http.js'
 import { REGIONS } from '../core/regions.js'
-import { accountSlots } from './pool.js'
+import { accountSlots, listAccounts, slotFor } from './pool.js'
 import { setCredential } from '../core/paths.js'
 
 const USER_RESOURCE_PATH = '/v2/billing/meter/get-user-resource'
@@ -144,6 +144,35 @@ export async function fetchCredits(ctx, region) {
   return { supported: true, ok: true, total: round(total), daily: round(daily), packages }
 }
 
+/**
+ * Read each signed-in account and calculate the deployment total in one place.
+ * Failed account reads remain visible but do not poison the other accounts' total.
+ */
+export async function readBalances(ctx, region) {
+  const accounts = await Promise.all(listAccounts(region).map(async (account) => {
+    let credits
+    try {
+      credits = await fetchCredits(ctx, slotFor(region, account.id))
+    } catch (error) {
+      credits = { supported: true, ok: false, reason: String(error?.message ?? error) }
+    }
+    return { id: account.id, credits }
+  }))
+  let total = 0
+  let daily = 0
+  let known = 0
+  for (const account of accounts) {
+    if (account.credits?.ok !== true || typeof account.credits.total !== 'number') continue
+    total += account.credits.total
+    daily += typeof account.credits.daily === 'number' ? account.credits.daily : 0
+    known += 1
+  }
+  return {
+    accounts,
+    summary: known === 0 ? null : { supported: true, ok: true, total: round(total), daily: round(daily), accounts: known }
+  }
+}
+
 /** Today's check-in state; `supported: false` on the international deployment. */
 export async function fetchCheckinStatus(ctx, region) {
   if (CHECKIN_SUPPORTED[region.id] !== true) return { supported: false }
@@ -191,17 +220,26 @@ export async function claimDailyCheckin(ctx, region) {
   }
 }
 
-async function rememberClaim(ctx, region, outcome) {
+async function rememberClaim(ctx, region, reason, outcome) {
   try {
     const meta = await readMeta(ctx, region)
-    if (meta === undefined) return
+    if (meta === undefined) return false
     setCredential(region.metaRef, JSON.stringify({
       ...meta,
-      checkin: { day: localDayKey(), at: Date.now(), ...outcome }
+      checkin: { day: localDayKey(), at: Date.now(), reason, ...outcome }
     }))
+    return true
   } catch {
     // bookkeeping only — never let it break the claim path
+    return false
   }
+}
+
+/** Claim and remember one account's outcome; metadata failures never undo a claim. */
+export async function claimAndRemember(ctx, slot, reason) {
+  const outcome = await claimDailyCheckin(ctx, slot)
+  const recorded = await rememberClaim(ctx, slot, reason, outcome)
+  return { ...outcome, recorded }
 }
 
 /**
@@ -223,8 +261,7 @@ export async function runAutoClaim(ctx, reason) {
     for (const slot of accountSlots(region)) {
       const key = slotKey(slot)
       try {
-        const outcome = await claimDailyCheckin(ctx, slot)
-        await rememberClaim(ctx, slot, { reason, ...outcome })
+        const outcome = await claimAndRemember(ctx, slot, reason)
         if (outcome.claimed) {
           ctx.logger.info(`[workbuddy] ${key}: 自动签到成功，获得 ${outcome.credit ?? 0} 积分（${reason}）`)
         } else if (outcome.already !== true && outcome.reason !== '未登录') {

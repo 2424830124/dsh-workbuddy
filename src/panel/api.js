@@ -18,13 +18,12 @@ import { accountOf, beginLogin, cancelLogin, logoutRegion, pendingAccounts, pend
 import { accountSlots, listAccounts, newAccountId, slotFor } from '../account/pool.js'
 import { invalidateBusy, fetchBusyLevels } from '../catalog/busy.js'
 import { SWEEP_MIN_INTERVAL_MS, aggregateAvailability, runSweep, sweepDue } from '../catalog/availability.js'
-import { claimDailyCheckin, fetchCheckinStatus, fetchCredits } from '../account/credits.js'
-import { localDayKey } from '../core/http.js'
+import { claimAndRemember, fetchCheckinStatus, readBalances } from '../account/credits.js'
+import { completeLogin } from '../account/onboarding.js'
 import { isEnabled, setEnabled } from '../catalog/model-prefs.js'
 import { readOfficialList, writeOfficialList } from '../catalog/official-list.js'
 import { REGIONS, REGION_IDS, sitePageUrl } from '../core/regions.js'
 import { notifyModelTopology } from '../core/topology.js'
-import { setCredential } from '../core/paths.js'
 
 const API_PREFIX = '/workbuddy'
 const MAX_BODY_BYTES = 16 * 1024
@@ -97,12 +96,12 @@ async function readJsonBody(req) {
 /**
  * The account table's payload.
  *
- * The two deployments are read **in parallel**: each side costs a credits call and a
- * check-in call, and doing them in sequence made every `/state` as slow as the sum of four
- * round trips (346 ms measured) — which the panel feels on every action, and a model switch
- * does not even need this payload.
+ * The deployments are read **in parallel**. Per deployment, account metadata and check-in
+ * reads run alongside `readBalances`, which makes one balance request per signed-in account.
+ * This keeps the deployment total and account rows on one snapshot; a model switch does not
+ * need this payload.
  *
- * Within one deployment the accounts are read in parallel for the same reason, and the
+ * Within one deployment the account reads are parallel for the same reason, and the
  * deployment-level fields are aggregated: `credits` is the sum over its accounts (that is
  * what the row shows), `loggedIn` is true when at least one account can be called, and
  * the first signed-in account still answers the top-level `nickname`/`expiresAt` the way a
@@ -117,18 +116,13 @@ async function statePayload(ctx, adapters) {
     const region = REGIONS[id]
     const pendingFlow = pendingLoginFor(region)
     const slots = accountSlots(region)
+    const balancesTask = readBalances(ctx, region)
     const accounts = (await Promise.all(slots.map(async (slot) => {
       const [status, meta, token] = await Promise.all([regionStatus(ctx, slot), readMeta(ctx, slot), readToken(ctx, slot)])
       const signedIn = token.length > 0
-      let credits = null
       let checkin = null
       if (signedIn) {
-        const [creditResult, checkinResult] = await Promise.all([
-          fetchCredits(ctx, slot).catch((error) => ({ supported: true, ok: false, reason: String(error?.message ?? error) })),
-          fetchCheckinStatus(ctx, slot).catch((error) => ({ supported: true, ok: false, reason: String(error?.message ?? error) }))
-        ])
-        credits = creditResult
-        checkin = checkinResult
+        checkin = await fetchCheckinStatus(ctx, slot).catch((error) => ({ supported: true, ok: false, reason: String(error?.message ?? error) }))
       }
       return {
         id: accountOf(slot),
@@ -141,11 +135,14 @@ async function statePayload(ctx, adapters) {
         expiresAt: typeof meta?.expiresAt === 'number' ? meta.expiresAt : 0,
         refreshable: typeof meta?.refreshToken === 'string' && meta.refreshToken.length > 0,
         pending: pendingLogins.has(slotKey(slot)),
-        credits,
+        credits: null,
         checkin,
         lastClaim: typeof meta?.checkin === 'object' && meta.checkin !== null ? meta.checkin : null
       }
     }))).filter((entry) => entry.hasToken === true)
+    const balances = await balancesTask
+    const creditByAccount = new Map(balances.accounts.map((entry) => [entry.id, entry.credits]))
+    for (const entry of accounts) entry.credits = creditByAccount.get(entry.id) ?? null
 
     let models = 0
     let modelsSource = null
@@ -161,18 +158,7 @@ async function statePayload(ctx, adapters) {
       }
     }
 
-    // The sums the rows show. A balance that could not be read is `null`, never 0 — the
-    // difference between "empty" and "unknown" is the whole point of the credit column.
-    let total = 0
-    let known = 0
-    let daily = 0
-    for (const entry of accounts) {
-      if (entry.credits?.ok !== true || typeof entry.credits.total !== 'number') continue
-      total += entry.credits.total
-      known += 1
-      if (typeof entry.credits.daily === 'number') daily += entry.credits.daily
-    }
-    const credits = known === 0 ? null : { supported: true, ok: true, total: round2(total), daily: round2(daily), accounts: known }
+    const credits = balances.summary
     const first = accounts.find((entry) => entry.loggedIn)
     const checkin = accounts.find((entry) => entry.checkin !== null)?.checkin ?? null
 
@@ -211,8 +197,6 @@ async function statePayload(ctx, adapters) {
   }))
   return { regions }
 }
-
-const round2 = (value) => Math.round(value * 100) / 100
 
 /**
  * Register the panel's routes. Call inside `ctx.inject(['webServer'], …)` so a
@@ -538,9 +522,10 @@ export function registerWorkbuddyApi(ctx, adapters, options = {}) {
           return
         }
         const named = url.searchParams.get('account')
-        const slot = named === null ? usableSlot(region) : slotFor(region, named)
+        const selected = named === null ? usableSlot(region) : slotFor(region, named)
         try {
-          sendJson(res, 200, { region: region.id, account: accountOf(slot), credits: await fetchCredits(ctx, slot) })
+          const balances = await readBalances(ctx, region)
+          sendJson(res, 200, { region: region.id, account: accountOf(selected), credits: balances.summary, accounts: balances.accounts })
         } catch (error) {
           sendJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
         }
@@ -628,14 +613,7 @@ export function registerWorkbuddyApi(ctx, adapters, options = {}) {
           return
         }
         const slot = slotFor(region, body.account === undefined ? accountOf(usableSlot(region)) : String(body.account))
-        const outcome = await claimDailyCheckin(ctx, slot)
-        const meta = await readMeta(ctx, slot)
-        if (meta !== undefined) {
-          setCredential(slot.metaRef, JSON.stringify({
-            ...meta,
-            checkin: { day: localDayKey(), at: Date.now(), reason: '手动', ...outcome }
-          }))
-        }
+        const outcome = await claimAndRemember(ctx, slot, '手动')
         sendJson(res, 200, { region: region.id, account: accountOf(slot), ...outcome, ...(await statePayload(ctx, adapters)) })
         return
       }
@@ -706,32 +684,7 @@ export function registerWorkbuddyApi(ctx, adapters, options = {}) {
               // into the slot it was given: the id is decided when the token arrives.
               fresh: body.add === true,
               onSuccess: (stored) => {
-                // Runs once the poll has the token, which is after this request has already
-                // answered. The picker's catalog is cached until it hears the topology event,
-                // so without this the newly reachable models stay invisible until something
-                // else happens to notify it — measured: the log showed the account signing in
-                // and its models arriving, but the notification only appearing at logout.
-                adapters[region.id]?.invalidateCatalog()
-                notifyModelTopology(ctx)
-                // The account that was written, which for 添加账号 is decided by the poll and
-                // is therefore not known here. Both of these are per account: probing the
-                // deployment would leave the new account without verdicts, and claiming for
-                // the wrong one would take credits the new account is owed.
-                const written = slotFor(region, stored.account)
-                const live = adapters[region.id]
-                void (async () => {
-                  try {
-                    const entries = await live?.models()
-                    if (live !== undefined && (entries?.length ?? 0) > 0) {
-                      await runSweep(ctx, written, entries.map((entry) => entry.id), { manual: true })
-                      live.invalidateCatalog()
-                      notifyModelTopology(ctx)
-                    }
-                  } catch { /* a failed probe must not break the login it followed */ }
-                })()
-                void claimDailyCheckin(ctx, written).then((outcome) => {
-                  if (outcome.claimed) ctx.logger.info(`[workbuddy] ${slotKey(written)}: 登录后签到成功，获得 ${outcome.credit ?? 0} 积分`)
-                }).catch(() => {})
+                void completeLogin(ctx, { region, stored, adapter: adapters[region.id] })
               }
             })
             sendJson(res, 200, { region: region.id, account: accountOf(slot), add: body.add === true, url: result.url, pending: result.pending })

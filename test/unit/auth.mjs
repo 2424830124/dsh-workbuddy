@@ -132,6 +132,32 @@ assert.equal([a, b].filter((entry) => entry.started).length, 1, 'only one flow i
 assert.equal([a, b].filter((entry) => entry.pending).length, 1, 'the other reports the pending one')
 globalThis.fetch = realFetch
 
+// A post-login hook can fail after storage; report that separately and keep the credentials.
+cancelLogin(region)
+const hookStore = createStore()
+const hookLogs = []
+const hookCtx = createCtx(hookStore, hookLogs)
+globalThis.fetch = async (url) => {
+  const target = String(url)
+  if (target.includes('/v2/plugin/auth/state')) {
+    return new Response(JSON.stringify({ code: 0, data: { state: 'hook-state', authUrl: 'https://example.com/hook-auth' } }), { status: 200 })
+  }
+  if (target.includes('/v2/plugin/auth/token')) {
+    return new Response(JSON.stringify({ code: 0, data: { accessToken: 'access-hook-success', refreshToken: 'refresh-hook', expiresIn: 3600 } }), { status: 200 })
+  }
+  if (target.includes('/v2/plugin/login/account')) {
+    return new Response(JSON.stringify({ code: 0, data: { uid: 'hook-user', nickname: '示例账号' } }), { status: 200 })
+  }
+  throw new Error(`unexpected login request: ${target}`)
+}
+const hooked = await beginLogin(hookCtx, region, { open: false, onSuccess: () => { throw new Error('onboarding failed') } })
+assert.equal(hooked.started, true)
+await new Promise((resolve) => setTimeout(resolve, 1700))
+assert.equal(readCredential(region.tokenRef), 'access-hook-success', 'hook failure does not undo the stored login')
+assert.ok(hookLogs.some((entry) => entry[0] === 'warn' && String(entry[1]).includes('登录后处理失败')), 'the failure is classified as post-login work')
+assert.ok(!hookLogs.some((entry) => String(entry[1]).includes('登录失败')), 'a successful login is never reported as failed')
+globalThis.fetch = realFetch
+
 // A missing credentials document is an empty store, not a crash.
 assert.equal(existsSync(join(process.env.DSH_HOME, 'nothing-here')), false)
 void readFileSync

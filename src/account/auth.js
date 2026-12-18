@@ -556,7 +556,11 @@ export async function beginLogin(ctx, region, options = {}) {
       const slot = slotFor(region, target)
       const stored = storeCredential(ctx, slot, token, account)
       ctx.logger.info(`[workbuddy] ${target}: 已登录 ${stored.nickname || stored.uid || '(未知)'}`)
-      await options.onSuccess?.(stored)
+      try {
+        await options.onSuccess?.(stored)
+      } catch (error) {
+        ctx.logger.warn(`[workbuddy] ${target}: 登录后处理失败 — ${error instanceof Error ? error.message : String(error)}`)
+      }
     } catch (error) {
       ctx.logger.warn(`[workbuddy] ${key}: 登录失败 — ${error instanceof Error ? error.message : String(error)}`)
     } finally {
